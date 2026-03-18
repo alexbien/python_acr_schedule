@@ -9,11 +9,11 @@ The Excel layout repeats this block for each week:
     --- Owl Shift block ---
     Row: col B = "Owl Shift",   cols C-I = EOIC names
     Row: col B = meal time,     cols C-I = operator names   (repeated)
-    Row: col B = "Backup",      cols C-I = backup names
-    Row: col B = meal time,     cols C-I = backup names     (repeated)
+    Row: col B = "Backup"/"Backup Ops", cols C-I = backup names
+    Row: col B = "Backup EOICs",        cols C-I = backup EOIC names
+    Row: col B = "Matrixed Ops",        cols C-I = matrixed operator names
     --- Day Shift block ---
     ...same pattern...
-    (optional unlabeled rows with names = Staff/Matrixed)
     --- Swing Shift block ---
     ...same pattern...
 
@@ -35,18 +35,39 @@ SHIFT_TIMES = {
 }
 
 _MEAL_RE = re.compile(r"^\d{2}:\d{2}\s*-\s*\d{2}:\d{2}$")
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")  # matches YYYY-MM-DD with optional suffix
 _DAY_NAMES = {"Mon", "Tues", "Wed", "Thurs", "Fri", "Sat", "Sun"}
 _SKIP_VALUES = {"Operations Shift Schedule", "through", "Meal Periods"}
 
+# Role labels that appear in column B
+_BACKUP_LABELS = {"Backup", "Backup Ops"}
+_ROLE_LABELS = {
+    "Backup": "Backup",
+    "Backup Ops": "Backup",
+    "Backup EOICs": "Backup EOIC",
+    "Matrixed Ops": "Matrixed",
+}
+
 
 def _cell_str(val):
-    """Normalise a cell value to a stripped string (or empty string)."""
+    """Normalise a cell value to a stripped string (or empty string).
+
+    Handles raw openpyxl values (datetime objects) and JSON API values
+    (dicts with 'value' key).
+    """
     if val is None:
         return ""
+    if isinstance(val, dict):
+        val = val.get("value", "")
+        if val is None:
+            return ""
     if isinstance(val, datetime):
         return val.strftime("%Y-%m-%d")
-    return str(val).strip()
+    s = str(val).strip()
+    # Normalise ISO datetime strings to just the date part
+    if _DATE_RE.match(s) and "T" in s:
+        s = s[:10]
+    return s
 
 
 def _is_meal_time(s):
@@ -68,7 +89,7 @@ def _is_name(s):
 
 def _shift_datetimes(date_str, shift_type):
     """Return (start, end) naive datetimes for a shift on the given date."""
-    dt = datetime.strptime(date_str, "%Y-%m-%d")
+    dt = datetime.strptime(date_str[:10], "%Y-%m-%d")
     start_t, end_t = SHIFT_TIMES[shift_type]
     start = dt.replace(hour=start_t.hour, minute=start_t.minute)
     if end_t == time(0, 0):
@@ -78,25 +99,50 @@ def _shift_datetimes(date_str, shift_type):
     return start, end
 
 
+def _emit(assignments, cells, dates, shift_type, role, meal_break):
+    """Add assignments for names found in cells."""
+    for day_idx, name in enumerate(cells):
+        if _is_name(name) and day_idx < len(dates) and dates[day_idx]:
+            start, end = _shift_datetimes(dates[day_idx], shift_type)
+            assignments.append({
+                "person_name": name,
+                "date": dates[day_idx][:10],
+                "shift_type": shift_type,
+                "role": role,
+                "meal_break": meal_break,
+                "shift_start": start.isoformat(),
+                "shift_end": end.isoformat(),
+            })
+
+
 def parse_assignments(file_data):
     """Parse the Excel schedule and return a list of assignment dicts.
 
-    Each dict has keys:
+    file_data can be either:
+      - bytes (raw Excel file contents, read via openpyxl)
+      - list  (pre-parsed 2D array from the JSON API)
+
+    Each returned dict has keys:
         person_name, date, shift_type, role, meal_break, shift_start, shift_end
 
     Dates and times are ISO-format strings.  Times are naive (Pacific).
     """
-    wb = openpyxl.load_workbook(filename=BytesIO(file_data), data_only=True)
-    sheet = wb[wb.sheetnames[0]]
-
-    rows = []
-    for row in sheet.iter_rows(values_only=True):
-        rows.append([_cell_str(c) for c in row])
+    if isinstance(file_data, (bytes, bytearray)):
+        wb = openpyxl.load_workbook(filename=BytesIO(file_data), data_only=True)
+        sheet = wb[wb.sheetnames[0]]
+        rows = []
+        for row in sheet.iter_rows(values_only=True):
+            rows.append([_cell_str(c) for c in row])
+    elif isinstance(file_data, list):
+        # Pre-parsed rows from JSON API
+        rows = [[_cell_str(c) for c in row] for row in file_data]
+    else:
+        raise TypeError(f"Expected bytes or list, got {type(file_data)}")
 
     assignments = []
     dates = []           # 7 date strings for current week
     shift_type = None    # "Owl", "Day", "Swing"
-    role = None          # "EOIC", "Operator", "Backup"
+    role = None          # "EOIC", "Operator", "Backup", etc.
     meal_break = None    # current meal break time string
 
     i = 0
@@ -138,87 +184,45 @@ def parse_assignments(file_data):
             shift_type = col_b.replace(" Shift", "")
             role = "EOIC"
             meal_break = None
-            # The EOIC names are in this same row
-            for day_idx, name in enumerate(cells):
-                if _is_name(name) and day_idx < len(dates) and dates[day_idx]:
-                    start, end = _shift_datetimes(dates[day_idx], shift_type)
-                    assignments.append({
-                        "person_name": name,
-                        "date": dates[day_idx],
-                        "shift_type": shift_type,
-                        "role": "EOIC",
-                        "meal_break": None,
-                        "shift_start": start.isoformat(),
-                        "shift_end": end.isoformat(),
-                    })
+            _emit(assignments, cells, dates, shift_type, "EOIC", None)
             i += 1
             continue
 
-        # --- Backup header ---
-        if col_b == "Backup" and shift_type:
-            role = "Backup"
+        # --- Named role labels (Backup, Backup Ops, Backup EOICs, Matrixed Ops) ---
+        if col_b in _ROLE_LABELS and shift_type:
+            role = _ROLE_LABELS[col_b]
             meal_break = None
-            # Backup names may be on this row
-            for day_idx, name in enumerate(cells):
-                if _is_name(name) and day_idx < len(dates) and dates[day_idx]:
-                    start, end = _shift_datetimes(dates[day_idx], shift_type)
-                    assignments.append({
-                        "person_name": name,
-                        "date": dates[day_idx],
-                        "shift_type": shift_type,
-                        "role": "Backup",
-                        "meal_break": None,
-                        "shift_start": start.isoformat(),
-                        "shift_end": end.isoformat(),
-                    })
+            _emit(assignments, cells, dates, shift_type, role, None)
+            i += 1
+            continue
+
+        # --- Parenthetical label like "(PPS Cert)" — skip the label, keep names ---
+        if col_b.startswith("(") and col_b.endswith(")") and shift_type:
+            current_role = role or "Operator"
+            _emit(assignments, cells, dates, shift_type, current_role, meal_break)
             i += 1
             continue
 
         # --- Meal break time in col B ---
         if _is_meal_time(col_b) and shift_type:
             meal_break = col_b
-            current_role = role if role in ("Operator", "Backup") else "Operator"
+            current_role = role if role not in ("EOIC",) else "Operator"
             if role == "EOIC":
-                # First meal row after EOIC row transitions to Operator
-                current_role = "Operator"
                 role = "Operator"
-            for day_idx, name in enumerate(cells):
-                if _is_name(name) and day_idx < len(dates) and dates[day_idx]:
-                    start, end = _shift_datetimes(dates[day_idx], shift_type)
-                    assignments.append({
-                        "person_name": name,
-                        "date": dates[day_idx],
-                        "shift_type": shift_type,
-                        "role": current_role,
-                        "meal_break": meal_break,
-                        "shift_start": start.isoformat(),
-                        "shift_end": end.isoformat(),
-                    })
+            _emit(assignments, cells, dates, shift_type, current_role, meal_break)
             i += 1
             continue
 
         # --- Unlabeled row with names (continuation of current role context) ---
         has_names = any(_is_name(n) for n in cells)
         if has_names and shift_type and not col_b:
-            current_role = role or "Staff"
-            for day_idx, name in enumerate(cells):
-                if _is_name(name) and day_idx < len(dates) and dates[day_idx]:
-                    start, end = _shift_datetimes(dates[day_idx], shift_type)
-                    assignments.append({
-                        "person_name": name,
-                        "date": dates[day_idx],
-                        "shift_type": shift_type,
-                        "role": current_role,
-                        "meal_break": meal_break,
-                        "shift_start": start.isoformat(),
-                        "shift_end": end.isoformat(),
-                    })
+            current_role = role or "Operator"
+            _emit(assignments, cells, dates, shift_type, current_role, meal_break)
             i += 1
             continue
 
         # --- Empty / unrecognised row: could be gap between shifts ---
         if col_b == "" and not any(_is_name(n) for n in cells):
-            # Reset meal break on blank rows
             meal_break = None
 
         i += 1
