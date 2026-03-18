@@ -53,11 +53,14 @@ def _cell_str(val):
     """Normalise a cell value to a stripped string (or empty string).
 
     Handles raw openpyxl values (datetime objects) and JSON API values
-    (dicts with 'value' key).
+    (dicts with 'value' key).  Struck-through cells (vacation, sick,
+    etc.) are returned as empty strings so they are excluded.
     """
     if val is None:
         return ""
     if isinstance(val, dict):
+        if val.get("strike"):
+            return ""
         val = val.get("value", "")
         if val is None:
             return ""
@@ -131,8 +134,15 @@ def parse_assignments(file_data):
         wb = openpyxl.load_workbook(filename=BytesIO(file_data), data_only=True)
         sheet = wb[wb.sheetnames[0]]
         rows = []
-        for row in sheet.iter_rows(values_only=True):
-            rows.append([_cell_str(c) for c in row])
+        for row in sheet.iter_rows(values_only=False):
+            row_data = []
+            for cell in row:
+                # Skip struck-through cells (vacation, sick, etc.)
+                if hasattr(cell, 'font') and cell.font and getattr(cell.font, 'strike', False):
+                    row_data.append("")
+                else:
+                    row_data.append(_cell_str(cell.value if hasattr(cell, 'value') else cell))
+            rows.append(row_data)
     elif isinstance(file_data, list):
         # Pre-parsed rows from JSON API
         rows = [[_cell_str(c) for c in row] for row in file_data]
